@@ -6,7 +6,7 @@ let jobTabId = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type === 'start' && !running) runJob(msg.url, msg.rows, msg.delay);
+  if (msg.type === 'start' && !running) runJob(msg.url, msg.rows, msg.delay, msg.gapMin ?? 0, msg.gapMax ?? 0);
   if (msg.type === 'stop') stopJob();
 });
 
@@ -34,7 +34,7 @@ function waitTabComplete(tabId, timeout = 30000) {
   });
 }
 
-async function runJob(url, rows, delaySec) {
+async function runJob(url, rows, delaySec, gapMin, gapMax) {
   running = true;
   stopFlag = false;
   // Giữ service worker sống trong lúc chạy
@@ -46,8 +46,17 @@ async function runJob(url, rows, delaySec) {
   try {
     tab = await chrome.tabs.create({ url: 'about:blank', active: true });
     jobTabId = tab.id;
-    for (const row of rows) {
+    for (const [i, row] of rows.entries()) {
       if (stopFlag) break;
+      if (i > 0) {
+        // Giãn cách ngẫu nhiên giữa 2 dòng; vẫn dừng được giữa chừng
+        const gapMs = (gapMin + Math.random() * (gapMax - gapMin)) * 1000;
+        job.nextAt = Date.now() + gapMs;
+        await chrome.storage.local.set({ job });
+        while (!stopFlag && Date.now() < job.nextAt) await sleep(250);
+        job.nextAt = null;
+        if (stopFlag) break;
+      }
       const res = await submitOne(tab.id, url, row, delaySec * 1000);
       if (stopFlag) break; // dòng đang dở bị cắt ngang → không ghi kết quả
       job.results.push({ ...row, ...res });
@@ -137,20 +146,48 @@ async function fillAndSubmit(row, waitMs) {
     el.dispatchEvent(new Event('blur', { bubbles: true }));
   };
 
-  // Nhóm lựa chọn (radio) chưa chọn → chọn cái đầu tiên; ô chọn (select) trống → chọn mục đầu tiên
-  const groups = {};
-  form.querySelectorAll('input[type=radio]').forEach((el) => { (groups[el.name || '_'] ||= []).push(el); });
-  Object.values(groups).forEach((g) => {
-    if (g.some((r) => r.checked)) return;
-    const r = g[0];
-    r.click();
-    if (!r.checked) { r.checked = true; r.dispatchEvent(new Event('change', { bubbles: true })); }
-  });
-  form.querySelectorAll('select').forEach((sel) => {
-    if (sel.value) return;
-    const opt = [...sel.options].find((o) => o.value && !o.disabled);
-    if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
-  });
+  // ===== Lựa chọn (radio / checkbox / select): chưa chọn → chọn mục đầu tiên =====
+  const inForm = (el) => el.form === form || form.contains(el);
+  const choiceInputs = () => [...document.querySelectorAll('input[type=radio], input[type=checkbox]')].filter(inForm);
+  const groupsOf = () => {
+    const g = {};
+    choiceInputs().forEach((el) => { (g[el.type + ':' + (el.name || '_')] ||= []).push(el); });
+    return Object.values(g);
+  };
+  const labelOf = (el) => (el.closest('label')?.innerText || el.parentElement?.innerText || el.value || '').trim();
+  const check = async (el) => {
+    if (el.checked) return true;
+    el.click();                                              // cách 1: bấm vào ô
+    if (!el.checked) el.closest('label')?.click();           // cách 2: bấm vào chữ bên cạnh
+    if (!el.checked && el.id) document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.click();
+    if (!el.checked) {                                       // cách 3: đặt trực tiếp
+      el.checked = true;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    return el.checked;
+  };
+  const chosen = [];
+  const pickChoices = async () => {
+    for (const g of groupsOf()) {
+      if (g.some((el) => el.checked)) continue;
+      // Checkbox lẻ không bắt buộc (vd. nhận tin khuyến mãi) thì bỏ qua
+      if (g[0].type === 'checkbox' && g.length === 1 && !g[0].required) continue;
+      const first = g.find((el) => !el.disabled) || g[0];
+      if (await check(first)) chosen.push(labelOf(first));
+    }
+    form.querySelectorAll('select').forEach((sel) => {
+      if (sel.value) return;
+      const opt = [...sel.options].find((o) => o.value && !o.disabled);
+      if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); chosen.push(opt.text.trim()); }
+    });
+  };
+  // Các lựa chọn có thể được LadiPage dựng chậm → chờ tối đa 3 giây cho chúng xuất hiện
+  for (let t = 0; t < 10 && !choiceInputs().length && !form.querySelector('select'); t++) {
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  await pickChoices();
 
   const missing = [];
   if (f.name) setVal(f.name, row.name); else if (row.name) missing.push('ô Tên');
@@ -165,6 +202,12 @@ async function fillAndSubmit(row, waitMs) {
   const btn = form.querySelector('button[type=submit], input[type=submit], .ladi-button')
     || form.querySelector('button');
   await new Promise((r) => setTimeout(r, 300));
+  // Kiểm tra lại ngay trước khi gửi: còn lựa chọn nào trình duyệt báo thiếu thì chọn lại
+  await pickChoices();
+  for (const el of form.querySelectorAll('input[type=radio]:invalid, input[type=checkbox]:invalid')) {
+    if (await check(el)) chosen.push(labelOf(el));
+  }
+  const stillInvalid = [...form.querySelectorAll('input[type=radio]:invalid, input[type=checkbox]:invalid')];
   if (btn) btn.click(); else if (form.requestSubmit) form.requestSubmit(); else form.submit();
 
   // Theo dõi kết quả: form được xoá trắng / có thông báo thành công
@@ -178,7 +221,9 @@ async function fillAndSubmit(row, waitMs) {
     const now = norm(document.body.innerText);
     if (now !== before && successRe.test(now) && !successRe.test(before)) break;
   }
-  const note = [missing.length && 'thiếu ' + missing.join(', '),
+  const note = [chosen.length && 'đã chọn: ' + [...new Set(chosen)].map((x) => x.slice(0, 40)).join(' | '),
+    stillInvalid.length && 'KHÔNG chọn được lựa chọn bắt buộc',
+    missing.length && 'thiếu ' + missing.join(', '),
     emptyRequired.length && 'ô bắt buộc trống: ' + emptyRequired.join(', ')].filter(Boolean).join('; ');
   const cleared = phoneEl && !phoneEl.value;
   const msgShown = successRe.test(norm(document.body.innerText)) && !successRe.test(before);

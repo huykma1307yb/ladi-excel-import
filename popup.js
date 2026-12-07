@@ -61,8 +61,11 @@ async function start(limit) {
   const url = $('url').value.trim();
   if (!/^https?:\/\//.test(url)) { alert('Nhập link landing page hợp lệ'); return; }
   const delay = Math.max(2, Number($('delay').value) || 5);
-  await chrome.storage.local.set({ lastUrl: url, delay });
-  chrome.runtime.sendMessage({ type: 'start', url, delay, rows: limit ? rows.slice(0, limit) : rows });
+  let gapMin = Math.max(0, Number($('gapMin').value) || 0);
+  let gapMax = Math.max(0, Number($('gapMax').value) || 0);
+  if (gapMax < gapMin) [gapMin, gapMax] = [gapMax, gapMin];
+  await chrome.storage.local.set({ lastUrl: url, delay, gapMin, gapMax });
+  chrome.runtime.sendMessage({ type: 'start', url, delay, gapMin, gapMax, rows: limit ? rows.slice(0, limit) : rows });
 }
 
 $('test').onclick = () => start(1);
@@ -95,7 +98,8 @@ function render(job) {
   running = job.running;
   const ok = job.results.filter((r) => r.status === 'OK').length;
   const bad = job.results.length - ok;
-  $('status').textContent = `${running ? 'Đang chạy' : 'Đã xong'}: ${job.results.length}/${job.total} — OK ${ok}, lỗi/không rõ ${bad}`;
+  const wait = running && job.nextAt > Date.now() ? ` — chờ ${Math.ceil((job.nextAt - Date.now()) / 1000)}s tới dòng tiếp` : '';
+  $('status').textContent = `${running ? 'Đang chạy' : 'Đã xong'}: ${job.results.length}/${job.total} — OK ${ok}, lỗi/không rõ ${bad}${wait}`;
   $('log').innerHTML = job.results.map((r, i) => {
     const cls = r.status === 'OK' ? 'ok' : r.status === 'LỖI' ? 'err' : 'warn';
     return `<div class="${cls}">${i + 1}. ${esc(r.name)} – ${esc(r.phone)}: ${r.status}${r.note ? ' (' + esc(r.note) + ')' : ''}</div>`;
@@ -105,14 +109,19 @@ function render(job) {
   refreshButtons();
 }
 
-chrome.storage.onChanged.addListener((c) => { if (c.job) render(c.job.newValue); });
+let lastJob = null;
+chrome.storage.onChanged.addListener((c) => { if (c.job) { lastJob = c.job.newValue; render(lastJob); } });
+setInterval(() => { if (lastJob?.running && lastJob.nextAt) render(lastJob); }, 1000); // đếm ngược
 
 (async () => {
-  const s = await chrome.storage.local.get(['lastUrl', 'delay', 'job', 'pendingRows']);
+  const s = await chrome.storage.local.get(['lastUrl', 'delay', 'gapMin', 'gapMax', 'job', 'pendingRows']);
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   $('url').value = tab && /^https?:/.test(tab.url) ? tab.url : (s.lastUrl || '');
   if (s.delay) $('delay').value = s.delay;
+  if (s.gapMin !== undefined) $('gapMin').value = s.gapMin;
+  if (s.gapMax !== undefined) $('gapMax').value = s.gapMax;
   if (s.pendingRows?.length) { rows = s.pendingRows; showPreview(); }
+  lastJob = s.job;
   render(s.job);
   refreshButtons();
 })();
