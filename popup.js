@@ -37,6 +37,13 @@ function parseSheet(aoa) {
   })).filter((r) => r.name || r.phone);
 }
 
+// Chạy trong trang: có ô nhập số điện thoại không?
+function hasPhoneForm() {
+  return [...document.querySelectorAll('form input')].some((el) =>
+    el.type === 'tel' || /phone|tel|sdt|dien_?thoai|mobile/i.test(el.name || '')
+    || /điện thoại|sđt|sdt|phone/i.test(el.placeholder || ''));
+}
+
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 function showPreview() {
@@ -116,7 +123,22 @@ setInterval(() => { if (lastJob?.running && lastJob.nextAt) render(lastJob); }, 
 (async () => {
   const s = await chrome.storage.local.get(['lastUrl', 'delay', 'gapMin', 'gapMax', 'job', 'pendingRows']);
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  $('url').value = tab && /^https?:/.test(tab.url) ? tab.url : (s.lastUrl || '');
+  // Tab đang mở có thể là trang cảm ơn → chỉ lấy link của nó nếu trang có form điền SĐT
+  let tabHasForm = false;
+  if (tab && /^https?:/.test(tab.url)) {
+    try {
+      const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: hasPhoneForm });
+      tabHasForm = !!r?.result;
+    } catch (e) { /* trang không cho chạy script */ }
+  }
+  if (tabHasForm) $('url').value = tab.url;
+  else if (s.lastUrl) {
+    $('url').value = s.lastUrl;
+    $('urlHint').textContent = 'Tab đang mở không có form → dùng link form lần trước.';
+  } else if (tab && /^https?:/.test(tab.url)) {
+    $('url').value = tab.url;
+    $('urlHint').textContent = 'Không thấy form trên tab đang mở – kiểm tra lại link.';
+  }
   if (s.delay) $('delay').value = s.delay;
   if (s.gapMin !== undefined) $('gapMin').value = s.gapMin;
   if (s.gapMax !== undefined) $('gapMax').value = s.gapMax;

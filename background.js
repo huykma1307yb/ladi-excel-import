@@ -1,92 +1,184 @@
 // Điều khiển: mở landing page, điền từng dòng vào form, bấm gửi, ghi kết quả.
+// Tiến độ được lưu trong storage → nếu Chrome tắt ngầm service worker (hay xảy ra khi
+// trang chuyển sang trang cảm ơn), lần thức dậy sau sẽ tự chạy tiếp từ dòng chưa gửi.
 let stopFlag = false;
 let running = false;
 let jobTabId = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const save = (job) => chrome.storage.local.set({ job });
 
 chrome.runtime.onMessage.addListener((msg) => {
-  if (msg.type === 'start' && !running) runJob(msg.url, msg.rows, msg.delay, msg.gapMin ?? 0, msg.gapMax ?? 0);
+  if (msg.type === 'start' && !running) startJob(msg);
   if (msg.type === 'stop') stopJob();
 });
+
+// Đồng hồ báo thức: đánh thức service worker mỗi 30s, nếu job còn dở thì chạy tiếp
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') resumeIfNeeded(); });
+chrome.runtime.onStartup.addListener(resumeIfNeeded);
+resumeIfNeeded();
+
+async function resumeIfNeeded() {
+  if (running) return;
+  const { job } = await chrome.storage.local.get('job');
+  if (!job?.running) { chrome.alarms.clear('keepalive'); return; }
+  if (job.stopRequested || !job.rows) { job.running = false; await save(job); return; }
+  runJob(job);
+}
+
+async function startJob(msg) {
+  const job = {
+    running: true, total: msg.rows.length, results: [], url: msg.url, rows: msg.rows,
+    delay: msg.delay, gapMin: msg.gapMin ?? 0, gapMax: msg.gapMax ?? 0,
+    tabId: null, inProgress: null, stopRequested: false,
+  };
+  await save(job);
+  runJob(job);
+}
 
 // Dừng ngay: đóng tab đang chạy để cắt dòng đang gửi dở
 async function stopJob() {
   stopFlag = true;
-  if (jobTabId !== null) chrome.tabs.remove(jobTabId).catch(() => {});
-  if (!running) {
-    // Service worker có thể đã khởi động lại → job trong storage bị kẹt "đang chạy"
-    const { job } = await chrome.storage.local.get('job');
-    if (job?.running) { job.running = false; await chrome.storage.local.set({ job }); }
+  const { job } = await chrome.storage.local.get('job');
+  const tabId = jobTabId ?? job?.tabId;
+  if (tabId != null) chrome.tabs.remove(tabId).catch(() => {});
+  if (job) {
+    job.stopRequested = true;
+    if (!running) job.running = false;
+    await save(job);
   }
 }
 
 // Người dùng tự đóng tab đang chạy cũng coi như bấm Dừng
 chrome.tabs.onRemoved.addListener((id) => { if (id === jobTabId) stopFlag = true; });
 
-function waitTabComplete(tabId, timeout = 30000) {
-  return new Promise((resolve) => {
-    const done = () => { clearTimeout(t); chrome.tabs.onUpdated.removeListener(onUpd); resolve(); };
-    const onUpd = (id, info) => { if (id === tabId && info.status === 'complete') done(); };
-    const t = setTimeout(done, timeout);
-    chrome.tabs.onUpdated.addListener(onUpd);
-    chrome.tabs.get(tabId).then((tab) => { if (tab.status === 'complete') done(); }).catch(done);
-  });
+// Trang cảm ơn mở ở tab mới → đóng luôn, tab chính vẫn quay lại form
+chrome.tabs.onCreated.addListener((t) => {
+  if (jobTabId !== null && t.openerTabId === jobTabId) chrome.tabs.remove(t.id).catch(() => {});
+});
+
+// So trang theo tên miền + đường dẫn (bỏ ?query, #hash) để biết đang ở form hay trang khác
+const pageKey = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/\/$/, ''); } catch { return u; } };
+
+// Mở lại landing page và chờ chính trang đó tải xong (không nhầm với trang cảm ơn cũ)
+async function openForm(tabId, url) {
+  const prev = pageKey((await chrome.tabs.get(tabId)).url || '');
+  await chrome.tabs.update(tabId, { url, active: true });
+  const deadline = Date.now() + 30000;
+  await sleep(500);
+  while (Date.now() < deadline && !stopFlag) {
+    const t = await chrome.tabs.get(tabId);
+    const key = pageKey(t.url || '');
+    // Đúng trang form, hoặc đã rời trang cũ (trường hợp link form tự chuyển sang đường dẫn khác)
+    if (t.status === 'complete' && (key === pageKey(url) || (key !== prev && prev !== pageKey(url)))) return true;
+    await sleep(300);
+  }
+  return false;
 }
 
-async function runJob(url, rows, delaySec, gapMin, gapMax) {
+// Chờ trang hiện form có ô SĐT (trang cảm ơn sẽ không có)
+async function waitForForm(tabId, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !stopFlag) {
+    try {
+      const r = await withTimeout(chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => [...document.querySelectorAll('form input')].some((el) =>
+          el.type === 'tel' || /phone|tel|sdt|dien_?thoai|mobile/i.test(el.name || '')
+          || /điện thoại|sđt|sdt|phone/i.test(el.placeholder || '')),
+      }), 3000);
+      if (r?.[0]?.result) return true;
+    } catch (e) { /* trang đang tải */ }
+    await sleep(500);
+  }
+  return false;
+}
+
+// executeScript có thể treo mãi nếu trang chuyển đi giữa chừng → đặt giới hạn thời gian
+const withTimeout = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r(null), ms))]);
+
+async function runJob(job) {
+  if (running) return;
   running = true;
   stopFlag = false;
-  // Giữ service worker sống trong lúc chạy
+  chrome.alarms.create('keepalive', { periodInMinutes: 0.5 });
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
-  const job = { running: true, total: rows.length, results: [], url };
-  await chrome.storage.local.set({ job });
 
-  let tab;
   try {
-    tab = await chrome.tabs.create({ url: 'about:blank', active: true });
-    jobTabId = tab.id;
-    for (const [i, row] of rows.entries()) {
+    // Dùng lại tab cũ nếu còn (trường hợp chạy tiếp), không thì mở tab mới
+    let tab = job.tabId != null ? await chrome.tabs.get(job.tabId).catch(() => null) : null;
+    if (!tab) tab = await chrome.tabs.create({ url: 'about:blank', active: true });
+    jobTabId = job.tabId = tab.id;
+    await save(job);
+
+    while (job.results.length < job.rows.length) {
       if (stopFlag) break;
+      const i = job.results.length;
+      const row = job.rows[i];
+
+      // Bị tắt ngang lúc đang gửi dòng này → có thể đã gửi rồi, không gửi lại để tránh trùng đơn
+      if (job.inProgress === i) {
+        job.results.push({ ...row, status: 'KHÔNG RÕ', note: 'bị gián đoạn khi đang gửi – kiểm tra trong LadiPage xem đã có chưa' });
+        job.inProgress = null;
+        await save(job);
+        continue;
+      }
+
       if (i > 0) {
         // Giãn cách ngẫu nhiên giữa 2 dòng; vẫn dừng được giữa chừng
-        const gapMs = (gapMin + Math.random() * (gapMax - gapMin)) * 1000;
-        job.nextAt = Date.now() + gapMs;
-        await chrome.storage.local.set({ job });
+        if (!job.nextAt) job.nextAt = Date.now() + (job.gapMin + Math.random() * (job.gapMax - job.gapMin)) * 1000;
+        await save(job);
         while (!stopFlag && Date.now() < job.nextAt) await sleep(250);
-        job.nextAt = null;
         if (stopFlag) break;
       }
-      const res = await submitOne(tab.id, url, row, delaySec * 1000);
+      job.nextAt = null;
+      job.inProgress = i;
+      await save(job);
+
+      const res = await submitOne(tab.id, job.url, row, job.delay * 1000);
       if (stopFlag) break; // dòng đang dở bị cắt ngang → không ghi kết quả
       job.results.push({ ...row, ...res });
-      await chrome.storage.local.set({ job });
+      job.inProgress = null;
+      await save(job);
     }
+
+    // Xong (kể cả Thử 1 dòng): đưa tab về lại trang form
+    if (!stopFlag) await chrome.tabs.update(tab.id, { url: job.url }).catch(() => {});
   } catch (e) {
     if (!stopFlag) job.results.push({ name: '', phone: '', address: '', status: 'LỖI', note: 'Dừng: ' + e.message });
   } finally {
     clearInterval(keepAlive);
+    chrome.alarms.clear('keepalive');
     jobTabId = null;
     job.running = false;
+    job.nextAt = null;
     running = false;
-    await chrome.storage.local.set({ job });
+    await save(job);
   }
 }
 
 async function submitOne(tabId, url, row, waitMs) {
-  await chrome.tabs.update(tabId, { url });
-  await sleep(300);
-  await waitTabComplete(tabId);
-  await sleep(1500); // chờ script LadiPage khởi tạo form
+  // Dù đang ở trang cảm ơn hay trang nào khác: mở lại trang form gốc, thấy form rồi mới điền
+  let ready = false;
+  for (let attempt = 0; attempt < 3 && !ready && !stopFlag; attempt++) {
+    await openForm(tabId, url);
+    ready = await waitForForm(tabId, 8000);
+  }
+  if (stopFlag) return { status: 'LỖI', note: 'đã dừng' };
+  if (!ready) {
+    const t = await chrome.tabs.get(tabId);
+    return { status: 'LỖI', note: 'mở lại 3 lần vẫn không thấy form (đang ở ' + t.url + ')' };
+  }
+  await sleep(800); // chờ script LadiPage khởi tạo xong
 
   let result;
   try {
-    const [inj] = await chrome.scripting.executeScript({
+    const res = await withTimeout(chrome.scripting.executeScript({
       target: { tabId },
       func: fillAndSubmit,
       args: [row, waitMs],
-    });
-    result = inj?.result;
+    }), waitMs + 15000);
+    result = res?.[0]?.result;
   } catch (e) {
     result = null; // trang chuyển hướng giữa chừng → kiểm tra URL bên dưới
   }
@@ -94,7 +186,7 @@ async function submitOne(tabId, url, row, waitMs) {
   if (!result || result.status === 'NAVIGATED') {
     await sleep(1000);
     const t = await chrome.tabs.get(tabId);
-    const moved = t.url && stripHash(t.url) !== stripHash(url);
+    const moved = t.url && pageKey(t.url) !== pageKey(url);
     return moved
       ? { status: 'OK', note: 'chuyển tới ' + t.url }
       : { status: 'KHÔNG RÕ', note: 'không xác nhận được kết quả' };
@@ -102,7 +194,6 @@ async function submitOne(tabId, url, row, waitMs) {
   return result;
 }
 
-const stripHash = (u) => u.split('#')[0].replace(/\/$/, '');
 
 // ===== Chạy bên trong trang =====
 async function fillAndSubmit(row, waitMs) {
