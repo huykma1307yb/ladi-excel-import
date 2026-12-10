@@ -38,6 +38,8 @@ function parseSheet(aoa) {
 }
 
 // Chạy trong trang: có ô nhập số điện thoại không?
+const pageKey = (u) => { try { const x = new URL(u); return x.origin + x.pathname.replace(/\/$/, ''); } catch { return u; } };
+
 function hasPhoneForm() {
   return [...document.querySelectorAll('form input')].some((el) =>
     el.type === 'tel' || /phone|tel|sdt|dien_?thoai|mobile/i.test(el.name || '')
@@ -67,11 +69,16 @@ $('file').addEventListener('change', async (e) => {
 async function start(limit) {
   const url = $('url').value.trim();
   if (!/^https?:\/\//.test(url)) { alert('Nhập link landing page hợp lệ'); return; }
+  const { thankKeys = [] } = await chrome.storage.local.get('thankKeys');
+  if (thankKeys.includes(pageKey(url)) || /cam-?on|thank|thanh-?cong|success/i.test(new URL(url).pathname)) {
+    alert('Link này là TRANG CẢM ƠN, không phải trang form:\n' + url + '\n\nMở trang LadiPage có form rồi bấm lại icon extension, hoặc dán đúng link trang form.');
+    return;
+  }
   const delay = Math.max(2, Number($('delay').value) || 5);
   let gapMin = Math.max(0, Number($('gapMin').value) || 0);
   let gapMax = Math.max(0, Number($('gapMax').value) || 0);
   if (gapMax < gapMin) [gapMin, gapMax] = [gapMax, gapMin];
-  await chrome.storage.local.set({ lastUrl: url, delay, gapMin, gapMax });
+  await chrome.storage.local.set({ delay, gapMin, gapMax });
   chrome.runtime.sendMessage({ type: 'start', url, delay, gapMin, gapMax, rows: limit ? rows.slice(0, limit) : rows });
 }
 
@@ -112,6 +119,8 @@ function render(job) {
     return `<div class="${cls}">${i + 1}. ${esc(r.name)} – ${esc(r.phone)}: ${r.status}${r.note ? ' (' + esc(r.note) + ')' : ''}</div>`;
   }).join('');
   $('log').scrollTop = 1e9;
+  $('steps').textContent = (job.steps || []).join('\n');
+  $('steps').scrollTop = 1e9;
   $('download').hidden = !job.results.length;
   refreshButtons();
 }
@@ -121,7 +130,9 @@ chrome.storage.onChanged.addListener((c) => { if (c.job) { lastJob = c.job.newVa
 setInterval(() => { if (lastJob?.running && lastJob.nextAt) render(lastJob); }, 1000); // đếm ngược
 
 (async () => {
-  const s = await chrome.storage.local.get(['lastUrl', 'delay', 'gapMin', 'gapMax', 'job', 'pendingRows']);
+  $('ver').textContent = 'v' + chrome.runtime.getManifest().version;
+  chrome.storage.local.remove('lastUrl'); // link cũ có thể là trang cảm ơn → bỏ
+  const s = await chrome.storage.local.get(['formUrl', 'delay', 'gapMin', 'gapMax', 'job', 'pendingRows']);
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   // Tab đang mở có thể là trang cảm ơn → chỉ lấy link của nó nếu trang có form điền SĐT
   let tabHasForm = false;
@@ -132,12 +143,11 @@ setInterval(() => { if (lastJob?.running && lastJob.nextAt) render(lastJob); }, 
     } catch (e) { /* trang không cho chạy script */ }
   }
   if (tabHasForm) $('url').value = tab.url;
-  else if (s.lastUrl) {
-    $('url').value = s.lastUrl;
-    $('urlHint').textContent = 'Tab đang mở không có form → dùng link form lần trước.';
-  } else if (tab && /^https?:/.test(tab.url)) {
-    $('url').value = tab.url;
-    $('urlHint').textContent = 'Không thấy form trên tab đang mở – kiểm tra lại link.';
+  else if (s.formUrl) {
+    $('url').value = s.formUrl;
+    $('urlHint').textContent = 'Tab đang mở không có form → dùng link form đã chạy được lần trước.';
+  } else {
+    $('urlHint').textContent = 'Tab đang mở không có form. Mở trang LadiPage có form rồi bấm lại icon, hoặc dán link form vào đây.';
   }
   if (s.delay) $('delay').value = s.delay;
   if (s.gapMin !== undefined) $('gapMin').value = s.gapMin;

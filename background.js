@@ -7,6 +7,18 @@ let jobTabId = null;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const save = (job) => chrome.storage.local.set({ job });
+const badge = (text, color = '#1a73e8') => {
+  chrome.action.setBadgeBackgroundColor({ color }).catch(() => {});
+  chrome.action.setBadgeText({ text: String(text) }).catch(() => {});
+};
+// Nhật ký từng bước (hiện trong popup) để biết đang làm gì / kẹt ở đâu
+let curJob = null;
+function step(msg) {
+  if (!curJob) return;
+  const t = new Date().toTimeString().slice(0, 8);
+  curJob.steps = [...(curJob.steps || []), `${t} ${msg}`].slice(-40);
+  save(curJob);
+}
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'start' && !running) startJob(msg);
@@ -101,6 +113,7 @@ async function runJob(job) {
   if (running) return;
   running = true;
   stopFlag = false;
+  curJob = job;
   chrome.alarms.create('keepalive', { periodInMinutes: 0.5 });
   const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(), 20000);
 
@@ -124,29 +137,49 @@ async function runJob(job) {
         continue;
       }
 
+      let fresh = false;
       if (i > 0) {
-        // Giãn cách ngẫu nhiên giữa 2 dòng; vẫn dừng được giữa chừng
+        // Quay về trang form NGAY (không đứng ở trang cảm ơn), rồi mới chờ giãn cách
+        step(`Dòng ${i + 1}: quay về trang form`);
+        await openForm(tab.id, job.url);
+        fresh = true;
         if (!job.nextAt) job.nextAt = Date.now() + (job.gapMin + Math.random() * (job.gapMax - job.gapMin)) * 1000;
-        await save(job);
-        while (!stopFlag && Date.now() < job.nextAt) await sleep(250);
+        step(`Dòng ${i + 1}: chờ giãn cách ${Math.max(0, Math.round((job.nextAt - Date.now()) / 1000))}s`);
+        while (!stopFlag && Date.now() < job.nextAt) {
+          badge(Math.ceil((job.nextAt - Date.now()) / 1000) + 's', '#888');
+          await sleep(250);
+        }
         if (stopFlag) break;
       }
       job.nextAt = null;
       job.inProgress = i;
       await save(job);
+      badge(`${i + 1}/${job.rows.length}`);
 
-      const res = await submitOne(tab.id, job.url, row, job.delay * 1000);
+      const res = await submitOne(tab.id, job.url, row, job.delay * 1000, fresh);
+      step(`Dòng ${i + 1}: ${res.status}${res.note ? ' – ' + res.note : ''}`);
       if (stopFlag) break; // dòng đang dở bị cắt ngang → không ghi kết quả
+      const noForm = res.noForm; delete res.noForm;
       job.results.push({ ...row, ...res });
+      // Ngay dòng đầu đã không thấy form → link sai (vd. link trang cảm ơn), dừng luôn
+      if (noForm && job.results.every((r) => r.status === 'LỖI')) {
+        job.results.push({ name: '', phone: '', address: '', status: 'LỖI',
+          note: 'ĐÃ DỪNG: link không phải trang form – mở trang LadiPage có form rồi chạy lại' });
+        job.inProgress = null;
+        break;
+      }
       job.inProgress = null;
       await save(job);
     }
 
     // Xong (kể cả Thử 1 dòng): đưa tab về lại trang form
-    if (!stopFlag) await chrome.tabs.update(tab.id, { url: job.url }).catch(() => {});
+    if (!stopFlag) { step('Xong – quay về trang form'); await chrome.tabs.update(tab.id, { url: job.url }).catch(() => {}); }
   } catch (e) {
     if (!stopFlag) job.results.push({ name: '', phone: '', address: '', status: 'LỖI', note: 'Dừng: ' + e.message });
+    step('Lỗi: ' + e.message);
   } finally {
+    badge('');
+    curJob = null;
     clearInterval(keepAlive);
     chrome.alarms.clear('keepalive');
     jobTabId = null;
@@ -157,36 +190,61 @@ async function runJob(job) {
   }
 }
 
-async function submitOne(tabId, url, row, waitMs) {
+async function submitOne(tabId, url, row, waitMs, fresh) {
   // Dù đang ở trang cảm ơn hay trang nào khác: mở lại trang form gốc, thấy form rồi mới điền
   let ready = false;
+  if (fresh) {
+    // Vừa mở lại form trong lúc giãn cách → nếu tab vẫn ở form thì dùng luôn
+    const t = await chrome.tabs.get(tabId);
+    if (pageKey(t.url || '') === pageKey(url)) ready = await waitForForm(tabId, 3000);
+  }
   for (let attempt = 0; attempt < 3 && !ready && !stopFlag; attempt++) {
+    step(attempt ? `mở lại trang form (lần ${attempt + 1})` : 'mở trang form');
     await openForm(tabId, url);
     ready = await waitForForm(tabId, 8000);
   }
   if (stopFlag) return { status: 'LỖI', note: 'đã dừng' };
   if (!ready) {
     const t = await chrome.tabs.get(tabId);
-    return { status: 'LỖI', note: 'mở lại 3 lần vẫn không thấy form (đang ở ' + t.url + ')' };
+    return { status: 'LỖI', note: 'mở lại 3 lần vẫn không thấy form (đang ở ' + t.url + ')', noForm: true };
   }
+  chrome.storage.local.set({ formUrl: url }); // link này chắc chắn là trang form
   await sleep(800); // chờ script LadiPage khởi tạo xong
+  step('thấy form – điền và bấm gửi');
 
-  let result;
+  // Chạy song song: điền + gửi trong trang, và canh tab rời trang form (sang trang cảm ơn)
+  let leftForm = false;
+  const watcher = (async () => {
+    const end = Date.now() + waitMs + 15000;
+    while (Date.now() < end && !stopFlag && !leftForm) {
+      await sleep(300);
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      if (!t) return 'gone';
+      if (t.url && !t.url.startsWith('about:') && pageKey(t.url) !== pageKey(url)) { leftForm = true; return 'left'; }
+    }
+    return null;
+  })();
+  let result = null;
   try {
-    const res = await withTimeout(chrome.scripting.executeScript({
-      target: { tabId },
-      func: fillAndSubmit,
-      args: [row, waitMs],
-    }), waitMs + 15000);
-    result = res?.[0]?.result;
-  } catch (e) {
-    result = null; // trang chuyển hướng giữa chừng → kiểm tra URL bên dưới
+    const out = await Promise.race([
+      chrome.scripting.executeScript({ target: { tabId }, func: fillAndSubmit, args: [row, waitMs] })
+        .then((res) => ({ res })).catch(() => ({ res: null })),
+      watcher.then((w) => ({ w })),
+    ]);
+    result = out.res?.[0]?.result || null;
+  } finally {
+    leftForm = true; // dừng watcher
   }
 
   if (!result || result.status === 'NAVIGATED') {
-    await sleep(1000);
+    await sleep(500);
     const t = await chrome.tabs.get(tabId);
     const moved = t.url && pageKey(t.url) !== pageKey(url);
+    if (moved) {
+      // Ghi nhớ trang cảm ơn để popup không bao giờ lấy nhầm nó làm link form
+      const { thankKeys = [] } = await chrome.storage.local.get('thankKeys');
+      if (!thankKeys.includes(pageKey(t.url))) chrome.storage.local.set({ thankKeys: [...thankKeys, pageKey(t.url)].slice(-50) });
+    }
     return moved
       ? { status: 'OK', note: 'chuyển tới ' + t.url }
       : { status: 'KHÔNG RÕ', note: 'không xác nhận được kết quả' };
